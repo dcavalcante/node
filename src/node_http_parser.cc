@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cstdlib>  // free()
 #include <cstring>  // strdup(), strchr()
+#include <memory>
 #include <vector>
 
 // This is a binding to llhttp (https://github.com/nodejs/llhttp)
@@ -168,7 +169,7 @@ struct StringPtr {
   // so. This is called at the end of each http_parser_execute() so as not
   // to leak references. See issue #2438 and test-http-parser-bad-ref.js.
   void Save(StringPtrAllocator* allocator) {
-    if (str_ == nullptr || on_heap_ ||
+    if (str_ == nullptr || heap_ ||
         (allocator != nullptr && allocator->Contains(str_))) {
       return;
     }
@@ -181,17 +182,12 @@ struct StringPtr {
         return;
       }
     }
-    char* s = new char[size_];
-    memcpy(s, str_, size_);
-    str_ = s;
-    on_heap_ = true;
+    GrowHeap(size_);
   }
 
   void Reset() {
-    if (on_heap_) {
-      delete[] str_;
-      on_heap_ = false;
-    }
+    heap_.reset();
+    capacity_ = 0;
     str_ = nullptr;
     size_ = 0;
   }
@@ -199,33 +195,39 @@ struct StringPtr {
   void Update(const char* str, size_t size, StringPtrAllocator* allocator) {
     if (str_ == nullptr) {
       str_ = str;
-    } else if (on_heap_ ||
-               (allocator != nullptr && allocator->Contains(str_)) ||
+    } else if (heap_) {
+      // Already owned: append in place, growing geometrically so that a value
+      // delivered in many small chunks costs amortized O(1) per byte.
+      if (size_ + size > capacity_) GrowHeap(size_ + size);
+      memcpy(heap_.get() + size_, str, size);
+    } else if ((allocator != nullptr && allocator->Contains(str_)) ||
                str_ + size_ != str) {
       // Non-consecutive input, make a copy
       const size_t new_size = size_ + size;
-      char* new_str = nullptr;
-
-      // Try allocator first (if not already on heap)
-      if (!on_heap_ && allocator != nullptr) {
-        new_str = allocator->TryAllocate(new_size);
-      }
-
+      char* new_str =
+          allocator != nullptr ? allocator->TryAllocate(new_size) : nullptr;
       if (new_str != nullptr) {
         memcpy(new_str, str_, size_);
         memcpy(new_str + size_, str, size);
         str_ = new_str;
       } else {
         // Fall back to heap
-        char* s = new char[new_size];
-        memcpy(s, str_, size_);
-        memcpy(s + size_, str, size);
-        if (on_heap_) delete[] str_;
-        str_ = s;
-        on_heap_ = true;
+        GrowHeap(new_size);
+        memcpy(heap_.get() + size_, str, size);
       }
     }
     size_ += size;
+  }
+
+  // Moves the current contents into an owned heap buffer that can hold at
+  // least `min_capacity` bytes.
+  void GrowHeap(size_t min_capacity) {
+    const size_t capacity = std::max(min_capacity, capacity_ * 2);
+    std::unique_ptr<char[]> buf(new char[capacity]);
+    if (size_ != 0) memcpy(buf.get(), str_, size_);
+    heap_ = std::move(buf);
+    str_ = heap_.get();
+    capacity_ = capacity;
   }
 
   Local<String> ToString(Environment* env) const {
@@ -244,8 +246,10 @@ struct StringPtr {
   }
 
   const char* str_ = nullptr;
-  bool on_heap_ = false;
   size_t size_ = 0;
+  // Owned storage once the value no longer fits in the parser's slab.
+  std::unique_ptr<char[]> heap_;
+  size_t capacity_ = 0;
 };
 
 // Intrusive doubly-linked list node, linked to itself when not in a list.
